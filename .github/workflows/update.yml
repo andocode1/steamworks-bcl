@@ -42,13 +42,54 @@ jobs:
             echo "run=false" >> "$GITHUB_OUTPUT"
           fi
 
-  build-and-deploy:
+  build:
     needs: check-schedule
     if: needs.check-schedule.outputs.should_run == 'true'
     timeout-minutes: 6
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    outputs:
+      ok: ${{ steps.scrape.outcome }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Cache Playwright browsers
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-chromium-v1
+          restore-keys: |
+            playwright-${{ runner.os }}-chromium-
+
+      - name: Install Playwright and Chromium
+        run: |
+          pip install playwright pytz
+          playwright install --with-deps chromium
+
+      - name: Run BCL scraper (Attempt 1)
+        id: scrape
+        continue-on-error: true
+        run: python scrape_bcl.py
+
+      - name: Configure Pages
+        if: steps.scrape.outcome == 'success'
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        if: steps.scrape.outcome == 'success'
+        uses: actions/upload-pages-artifact@v4
+        with:
+          path: './public'
+
+  build-retry:
+    needs: [check-schedule, build]
+    if: always() && needs.check-schedule.outputs.should_run == 'true' && needs.build.outputs.ok != 'success'
+    timeout-minutes: 6
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -72,7 +113,7 @@ jobs:
           pip install playwright pytz
           playwright install --with-deps chromium
 
-      - name: Run BCL scraper
+      - name: Run BCL scraper (Attempt 2 - Fresh IP)
         run: python scrape_bcl.py
 
       - name: Configure Pages
@@ -83,6 +124,14 @@ jobs:
         with:
           path: './public'
 
+  deploy:
+    needs: [check-schedule, build, build-retry]
+    if: always() && needs.check-schedule.outputs.should_run == 'true' && (needs.build.outputs.ok == 'success' || needs.build-retry.result == 'success')
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
       - name: Wait for artifact indexing
         run: sleep 5
 

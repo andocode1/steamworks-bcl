@@ -465,12 +465,15 @@ async def fetch_live_skus_in_browser(page):
             timeout=30000,
         )
         status = resp.status if resp else 0
-        title = await page.title()
-        body_sample = await page.evaluate("() => (document.body && document.body.innerText || '').slice(0, 400)")
-        block_reason = is_block_page(status, title, body_sample)
+        for _ in range(4):
+            title = await page.title()
+            body_sample = await page.evaluate("() => (document.body && document.body.innerText || '').slice(0, 400)")
+            block_reason = is_block_page(status, title, body_sample)
+            if not block_reason:
+                break
+            await page.wait_for_timeout(2000)
         if block_reason:
             return sku_meta, block_reason
-
         await dismiss_overlays(page)
 
         for term in ["steamworks", "steelhead", "rascal"]:
@@ -1077,9 +1080,24 @@ async def main():
     probe_url_log = []
 
     async with async_playwright() as p:
-        browser = await p.chromium.launch(headless=True, args=["--no-sandbox", "--disable-dev-shm-usage"])
+        browser = await p.chromium.launch(
+            headless=True,
+            args=[
+                "--no-sandbox",
+                "--disable-dev-shm-usage",
+                "--disable-blink-features=AutomationControlled",
+            ],
+        )
         try:
-            context = await browser.new_context(user_agent=USER_AGENT, viewport={"width": 1280, "height": 900})
+            context = await browser.new_context(
+                user_agent=USER_AGENT,
+                viewport={"width": 1280, "height": 900},
+                locale="en-CA",
+                timezone_id="America/Vancouver",
+            )
+            await context.add_init_script(
+                "Object.defineProperty(navigator, 'webdriver', { get: () => undefined });"
+            )
             await setup_fast_routing(context)
 
             main_page = await context.new_page()

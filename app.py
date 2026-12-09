@@ -1,4 +1,5 @@
 import asyncio
+import gc
 import html as html_lib
 import json
 import os
@@ -6,11 +7,11 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from datetime import datetime
 import pytz
 import streamlit as st
-import streamlit.components.v1 as components
 from playwright.async_api import async_playwright
 
 st.set_page_config(
@@ -28,7 +29,7 @@ st.markdown(
       [data-testid="stDecoration"],
       [data-testid="stStatusWidget"] { display: none !important; }
       html, body, .stApp { background-color: #111317 !important; color: #f3f4f6 !important; }
-      .block-container { padding: 0.65rem 0.9rem 1rem 0.9rem !important; max-width: 100% !important; }
+      .block-container { padding: 0.6rem 0.9rem 0.8rem 0.9rem !important; max-width: 100% !important; }
       div.stButton > button[kind="primary"] {
         background-color: #855500 !important;
         border: 1px solid #d49400 !important;
@@ -47,6 +48,8 @@ st.markdown(
 )
 
 STARTING_REGION = "Sea-to-Sky, North Shore & Sunshine Coast"
+CACHE_TTL_SECONDS = 1800       # Auto-refresh live data every 30 minutes
+REFRESH_COOLDOWN_SECONDS = 90  # Prevent back-to-back manual refresh bursts
 
 # 1. GEOGRAPHIC REGION ORDER & CITY MAPPING (ALL BC)
 REGION_ORDER = [
@@ -201,7 +204,8 @@ CLEAN_LABELS = {
     "365329": "Rascal Paloma 473ml",
 }
 
-EXTRA_SKUS = ["239643", "239646", "365161", "657762", "365329"]
+# High-distribution SKUs preferred for probing BCL's inventory endpoint
+HIGH_DIST_PROBE_SKUS = ["102395", "51210", "189053", "862375", "46075", "171617"]
 USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
 NOISE_LINE_RE = re.compile(
@@ -215,6 +219,17 @@ ADDR_LINE_RE = re.compile(
     re.I,
 )
 CITY_LINE_RE = re.compile(r"^([A-Za-z0-9 .'\-]+?),\s*BC(?:\s+[A-Z]\d[A-Z]\s*\d[A-Z]\d)?$", re.I)
+
+
+@st.cache_resource
+def get_shared_store():
+    """Shared process-wide store so all concurrent users read one healthy snapshot."""
+    return {
+        "lock": threading.Lock(),
+        "payload": None,
+        "last_updated_mono": 0.0,
+        "last_error": None,
+    }
 
 
 def canonical_store_id(raw_name):
@@ -291,7 +306,6 @@ def detect_lto_and_price(src):
                     walk(v)
 
     walk(src)
-    # Strict price-drop check prevents full-price FEATURED items from entering LTO
     if reg_price is not None and cur_price is not None:
         is_lto = cur_price < reg_price - 0.001
     else:
@@ -456,7 +470,18 @@ def is_block_page(status, title, body_sample):
 
 
 async def launch_browser(p):
-    args = ["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"]
+    args = [
+        "--no-sandbox",
+        "--disable-dev-shm-usage",
+        "--disable-gpu",
+        "--disable-extensions",
+        "--disable-background-networking",
+        "--disable-sync",
+        "--metrics-recording-only",
+        "--no-first-run",
+        "--mute-audio",
+        "--renderer-process-limit=2",
+    ]
     exe = shutil.which("chromium") or shutil.which("chromium-browser")
     if exe:
         try:
@@ -485,6 +510,7 @@ async def setup_fast_routing(context):
 
 
 async def fetch_live_skus_in_browser(page):
+    """Fetch active Steamworks, Steelhead, and Rascal SKUs gently without tripping WAF bursts."""
     sku_meta = {}
     block_reason = None
 
@@ -508,97 +534,71 @@ async def fetch_live_skus_in_browser(page):
                 await page.wait_for_timeout(250)
                 break
 
-        responses = await page.evaluate(
-            """async (terms) => {
-                return await Promise.all(terms.map(async (t) => {
-                    try {
-                        const r = await fetch(`/ajax/browse?search=${encodeURIComponent(t)}&size=50&page=1`, {
-                            headers: { 'Accept': 'application/json' }
-                        });
-                        return { term: t, status: r.status, text: await r.text() };
-                    } catch (e) {
-                        return { term: t, status: 0, text: String(e) };
-                    }
-                }));
-            }""",
-            ["steamworks", "steelhead", "rascal"],
-        )
-
-        for res in responses:
-            term = res["term"]
-            if res["status"] in (403, 429, 503):
-                block_reason = f"Catalogue API HTTP {res['status']}"
-                continue
-            if res["status"] == 200:
-                try:
-                    data = json.loads(res["text"])
-                    for h in data.get("hits", {}).get("hits", []):
-                        src = h.get("_source", {})
-                        sku = str(src.get("sku") or h.get("_id") or "").strip()
-                        name = str(src.get("name") or src.get("title") or "").strip()
-                        cat = str(src.get("categoryClass") or src.get("category") or "").upper()
-                        if not sku or not sku.isdigit():
-                            continue
-                        if term == "steelhead" and ("WINE" in cat or "STEELHEAD" not in name.upper()):
-                            continue
-                        if term == "rascal" and ("WINE" in cat or "RASCAL" not in name.upper()):
-                            continue
-                        label = auto_format_label(sku, src)
-                        is_lto, sale_tag = detect_lto_and_price(src)
-                        if sku in MANUAL_LTO_SKUS:
-                            is_lto = True
-                        sku_meta[sku] = {
-                            "sku": sku,
-                            "label": label,
-                            "is_lto": is_lto,
-                            "sale_tag": sale_tag,
-                            "base_group": base_pack_group(label),
-                            "group": "LTO (On Sale)" if is_lto else base_pack_group(label),
-                        }
-                except Exception:
-                    pass
-
-        missing_extras = [s for s in EXTRA_SKUS if s not in sku_meta]
-        if missing_extras and not block_reason:
-            extra_checks = await page.evaluate(
-                """async (skus) => {
-                    return await Promise.all(skus.map(async (s) => {
+        for term in ["steamworks", "steelhead", "rascal"]:
+            res = None
+            for attempt in range(2):
+                res = await page.evaluate(
+                    """async (t) => {
                         try {
-                            const r = await fetch(`/product/${s}`);
-                            if (r.status !== 200) return { sku: s, ok: false };
-                            const t = await r.text();
-                            return { sku: s, ok: /where to buy/i.test(t) };
+                            const r = await fetch(`/ajax/browse?search=${encodeURIComponent(t)}&size=50&page=1`, {
+                                headers: { 'Accept': 'application/json' }
+                            });
+                            return { status: r.status, text: await r.text() };
                         } catch (e) {
-                            return { sku: s, ok: false };
+                            return { status: 0, text: String(e) };
                         }
-                    }));
-                }""",
-                missing_extras,
-            )
-            for chk in extra_checks:
-                if chk["ok"]:
-                    sku = chk["sku"]
-                    label = CLEAN_LABELS.get(sku, f"SKU {sku}")
-                    is_lto = sku in MANUAL_LTO_SKUS
+                    }""",
+                    term,
+                )
+                if res["status"] == 200:
+                    break
+                await page.wait_for_timeout(1200 * (attempt + 1))
+
+            if not res or res["status"] != 200:
+                if res and res["status"] in (403, 429, 503):
+                    block_reason = f"Catalogue API HTTP {res['status']}"
+                continue
+
+            try:
+                data = json.loads(res["text"])
+                for h in data.get("hits", {}).get("hits", []):
+                    src = h.get("_source", {})
+                    sku = str(src.get("sku") or h.get("_id") or "").strip()
+                    name = str(src.get("name") or src.get("title") or "").strip()
+                    cat = str(src.get("categoryClass") or src.get("category") or "").upper()
+                    if not sku or not sku.isdigit():
+                        continue
+                    if term == "steelhead" and ("WINE" in cat or "STEELHEAD" not in name.upper()):
+                        continue
+                    if term == "rascal" and ("WINE" in cat or "RASCAL" not in name.upper()):
+                        continue
+                    label = auto_format_label(sku, src)
+                    is_lto, sale_tag = detect_lto_and_price(src)
+                    if sku in MANUAL_LTO_SKUS:
+                        is_lto = True
                     sku_meta[sku] = {
                         "sku": sku,
                         "label": label,
                         "is_lto": is_lto,
-                        "sale_tag": "",
+                        "sale_tag": sale_tag,
                         "base_group": base_pack_group(label),
                         "group": "LTO (On Sale)" if is_lto else base_pack_group(label),
                     }
+            except Exception:
+                pass
+            await page.wait_for_timeout(200)
     except Exception as e:
         block_reason = f"Navigation error: {e}"
 
     return sku_meta, block_reason
 
 
-async def scrape_single_sku_modal(context, sku, capture_urls=False):
-    page = await context.new_page()
+async def scrape_sku_on_page(page, sku, capture_urls=False):
+    """Reuse a single low-RAM page to open Where to Buy and intercept BCL's inventory endpoint."""
     captured = []
     tasks = []
     block_hit = None
+    found = {}
 
     async def handle_res(res):
         try:
@@ -614,11 +614,12 @@ async def scrape_single_sku_modal(context, sku, capture_urls=False):
         except Exception:
             pass
 
-    page.on("response", lambda r: tasks.append(asyncio.create_task(handle_res(r))))
-    found = {}
+    def on_res(r):
+        tasks.append(asyncio.create_task(handle_res(r)))
 
+    page.on("response", on_res)
     try:
-        resp = await page.goto(f"https://www.bcliquorstores.com/product/{sku}", wait_until="domcontentloaded", timeout=20000)
+        resp = await page.goto(f"https://www.bcliquorstores.com/product/{sku}", wait_until="domcontentloaded", timeout=25000)
         status = resp.status if resp else 0
         if status in (403, 429, 503):
             return found, [], f"HTTP {status}"
@@ -636,10 +637,10 @@ async def scrape_single_sku_modal(context, sku, capture_urls=False):
         if await wtb.count() > 0:
             await wtb.click()
             try:
-                await page.wait_for_selector("text=/IN STOCK/i", timeout=6000)
-                await page.wait_for_timeout(300)
+                await page.wait_for_selector("text=/IN STOCK/i", timeout=12000)
+                await page.wait_for_timeout(400)
             except Exception:
-                await page.wait_for_timeout(800)
+                await page.wait_for_timeout(1200)
 
             if tasks:
                 await asyncio.gather(*tasks, return_exceptions=True)
@@ -659,96 +660,147 @@ async def scrape_single_sku_modal(context, sku, capture_urls=False):
     except Exception:
         pass
     finally:
-        await page.close()
+        page.remove_listener("response", on_res)
 
     urls = [u for u, _ in captured] if capture_urls else []
     return found, urls, block_hit
+
+
+async def fetch_api_batch(page, items):
+    """Fetch a small batch of SKU inventory endpoints inside the authenticated Chromium page."""
+    return await page.evaluate(
+        """async (batch) => {
+            return await Promise.all(batch.map(async (it) => {
+                const ctrl = new AbortController();
+                const timer = setTimeout(() => ctrl.abort(), 14000);
+                try {
+                    const r = await fetch(it.url, { signal: ctrl.signal });
+                    const txt = r.status === 200 ? await r.text() : "";
+                    return { sku: it.sku, status: r.status, text: txt };
+                } catch (e) {
+                    return { sku: it.sku, status: 0, text: "" };
+                } finally {
+                    clearTimeout(timer);
+                }
+            }));
+        }""",
+        items,
+    )
 
 
 async def scrape_all_inventory():
     t_start = time.monotonic()
     per_sku_results = {}
     blocks = []
+    mode = "unknown"
+    retries_used = 0
 
     async with async_playwright() as p:
         browser = await launch_browser(p)
-        context = await browser.new_context(user_agent=USER_AGENT, viewport={"width": 1280, "height": 900})
-        await setup_fast_routing(context)
+        try:
+            context = await browser.new_context(user_agent=USER_AGENT, viewport={"width": 1280, "height": 900})
+            await setup_fast_routing(context)
 
-        main_page = await context.new_page()
-        sku_meta, block_reason = await fetch_live_skus_in_browser(main_page)
-        if not sku_meta:
-            await browser.close()
-            return None, block_reason or "No active SKUs returned from BCL."
+            # Reuse 1 page for catalogue + API fetches, and 1 page for probing (stays well under 1 GB RAM)
+            main_page = await context.new_page()
+            sku_meta, block_reason = await fetch_live_skus_in_browser(main_page)
+            if not sku_meta:
+                return None, block_reason or "No active SKUs returned from BCL.", 0
 
-        all_skus = list(sku_meta.keys())
-        probe_sku = "102395" if "102395" in sku_meta else all_skus[0]
-        other_skus = [s for s in all_skus if s != probe_sku]
+            all_skus = list(sku_meta.keys())
+            probe_candidates = [s for s in HIGH_DIST_PROBE_SKUS if s in sku_meta] + [
+                s for s in all_skus if s not in HIGH_DIST_PROBE_SKUS
+            ]
 
-        probe_found, probe_urls, probe_block = await scrape_single_sku_modal(context, probe_sku, capture_urls=True)
-        per_sku_results[probe_sku] = probe_found
-        if probe_block:
-            blocks.append(probe_block)
+            probe_page = await context.new_page()
+            api_template = None
 
-        api_template = None
-        if other_skus:
-            test_sku = other_skus[0]
-            for u in probe_urls:
-                if re.search(rf"(?<!\d){re.escape(probe_sku)}(?!\d)", u):
-                    cand = re.sub(rf"(?<!\d){re.escape(probe_sku)}(?!\d)", "{sku}", u)
-                    test_res = await main_page.evaluate(
-                        """async (url) => {
-                            try {
-                                const r = await fetch(url);
-                                return { status: r.status, text: await r.text() };
-                            } catch (e) {
-                                return { status: 0, text: "" };
-                            }
-                        }""",
-                        cand.replace("{sku}", test_sku),
-                    )
-                    if test_res["status"] == 200:
-                        parsed = parse_payload_all(test_res["text"])
-                        if parsed:
-                            api_template = cand
-                            per_sku_results[test_sku] = parsed
-                            other_skus = other_skus[1:]
-                            break
-
-        if api_template:
-            batch_size = 6
-            for i in range(0, len(other_skus), batch_size):
-                batch = other_skus[i:i + batch_size]
-                batch_urls = [{"sku": s, "url": api_template.replace("{sku}", s)} for s in batch]
-                fetched = await main_page.evaluate(
-                    """async (items) => {
-                        return await Promise.all(items.map(async (it) => {
-                            try {
-                                const r = await fetch(it.url);
-                                return { sku: it.sku, status: r.status, text: r.status === 200 ? await r.text() : "" };
-                            } catch (e) {
-                                return { sku: it.sku, status: 0, text: "" };
-                            }
-                        }));
-                    }""",
-                    batch_urls,
-                )
-                for item in fetched:
-                    per_sku_results[item["sku"]] = parse_payload_all(item["text"]) if item["status"] == 200 else {}
-        else:
-            sem = asyncio.Semaphore(3)
-
-            async def worker(sku):
-                async with sem:
-                    found, _, b_err = await scrape_single_sku_modal(context, sku, capture_urls=False)
-                    return sku, found, b_err
-
-            for sku, found, b_err in await asyncio.gather(*(worker(s) for s in other_skus)):
-                per_sku_results[sku] = found
+            # Probe up to 3 high-distribution SKUs until we lock onto BCL's direct inventory API URL
+            for idx, p_sku in enumerate(probe_candidates[:3]):
+                found, urls, b_err = await scrape_sku_on_page(probe_page, p_sku, capture_urls=True)
+                if found:
+                    per_sku_results[p_sku] = found
                 if b_err:
                     blocks.append(b_err)
 
-        await browser.close()
+                if urls:
+                    val_candidates = [s for s in probe_candidates if s != p_sku and s not in per_sku_results]
+                    val_sku = val_candidates[0] if val_candidates else None
+                    for u in urls:
+                        if re.search(rf"(?<!\d){re.escape(p_sku)}(?!\d)", u):
+                            cand = re.sub(rf"(?<!\d){re.escape(p_sku)}(?!\d)", "{sku}", u)
+                            if val_sku:
+                                test_res = (await fetch_api_batch(main_page, [{"sku": val_sku, "url": cand.replace("{sku}", val_sku)}]))[0]
+                                parsed = parse_payload_all(test_res["text"]) if test_res["status"] == 200 else {}
+                                if parsed:
+                                    api_template = cand
+                                    per_sku_results[val_sku] = parsed
+                                    break
+                            else:
+                                api_template = cand
+                                break
+                if api_template:
+                    break
+                await main_page.wait_for_timeout(500)
+
+            remaining = [s for s in all_skus if s not in per_sku_results]
+
+            if api_template:
+                mode = "fast-api"
+                await probe_page.close()
+                probe_page = None
+
+                # Pass 1: Gentle batches of 2 with 250ms spacing to avoid BCL WAF throttling
+                for i in range(0, len(remaining), 2):
+                    batch = remaining[i:i + 2]
+                    items = [{"sku": s, "url": api_template.replace("{sku}", s)} for s in batch]
+                    fetched = await fetch_api_batch(main_page, items)
+                    for item in fetched:
+                        parsed = parse_payload_all(item["text"]) if item["status"] == 200 else {}
+                        if parsed:
+                            per_sku_results[item["sku"]] = parsed
+                        elif item["status"] in (403, 429, 503):
+                            blocks.append(f"HTTP {item['status']}")
+                    await main_page.wait_for_timeout(250)
+
+                # Pass 2 & Pass 3: Retry any missed/throttled SKUs one at a time with backoff
+                for retry_pass, delay_ms in [(1, 1500), (2, 3000)]:
+                    missing = [s for s in all_skus if not per_sku_results.get(s)]
+                    if not missing:
+                        break
+                    retries_used += len(missing)
+                    await main_page.wait_for_timeout(delay_ms)
+                    for s in missing:
+                        res = (await fetch_api_batch(main_page, [{"sku": s, "url": api_template.replace("{sku}", s)}]))[0]
+                        parsed = parse_payload_all(res["text"]) if res["status"] == 200 else {}
+                        if parsed:
+                            per_sku_results[s] = parsed
+                        await main_page.wait_for_timeout(450)
+            else:
+                # Safe sequential single-tab modal fallback (prevents 1 GB RAM crashes)
+                mode = "single-tab-modal"
+                for s in remaining:
+                    found, _, b_err = await scrape_sku_on_page(probe_page, s, capture_urls=False)
+                    if found:
+                        per_sku_results[s] = found
+                    if b_err:
+                        blocks.append(b_err)
+                    await main_page.wait_for_timeout(300)
+
+                # One retry pass for any modal timeouts
+                missing = [s for s in all_skus if not per_sku_results.get(s)]
+                if missing:
+                    retries_used += len(missing)
+                    await main_page.wait_for_timeout(1500)
+                    for s in missing:
+                        found, _, _ = await scrape_sku_on_page(probe_page, s, capture_urls=False)
+                        if found:
+                            per_sku_results[s] = found
+                        await main_page.wait_for_timeout(400)
+        finally:
+            await browser.close()
+
+    gc.collect()
 
     store_dir = {}
     for sid, disp, city in SEA_TO_SKY_ORDER:
@@ -793,13 +845,21 @@ async def scrape_all_inventory():
         )
     )
 
+    elapsed = round(time.monotonic() - t_start, 1)
+    discovered_cnt = len(sku_meta)
+    populated_cnt = len(sorted_skus)
+    print(
+        f"[BCL] mode={mode} | discovered={discovered_cnt} | populated={populated_cnt} | "
+        f"stores={len(sorted_stores)} | retries={retries_used} | elapsed={elapsed}s",
+        flush=True,
+    )
+
     if not sorted_skus:
         err = f"Blocked by BCL ({blocks[0]})" if blocks else "No active stock parsed across BC Liquor Stores."
-        return None, err
+        return None, err, discovered_cnt
 
     tz = pytz.timezone("America/Vancouver")
     ts = datetime.now(tz).strftime("%Y-%m-%d %I:%M %p PT")
-    elapsed = round(time.monotonic() - t_start, 1)
 
     return {
         "skus": sorted_skus,
@@ -808,7 +868,8 @@ async def scrape_all_inventory():
         "inventory": inventory,
         "timestamp": ts,
         "elapsed": elapsed,
-    }, None
+        "discovered": discovered_cnt,
+    }, None, discovered_cnt
 
 
 def run_async(coro):
@@ -822,9 +883,52 @@ def run_async(coro):
             loop.close()
 
 
-@st.cache_data(ttl=1800, show_spinner=False)
-def get_cached_inventory():
-    return run_async(scrape_all_inventory())
+def get_inventory_safe(force_refresh=False):
+    """Single-flight shared loader: protects RAM, blocks partial overwrites, isolates concurrent users."""
+    store = get_shared_store()
+    now = time.monotonic()
+    age = now - store["last_updated_mono"]
+    has_data = store["payload"] is not None
+
+    if has_data and not force_refresh and age < CACHE_TTL_SECONDS:
+        return store["payload"], None, None
+
+    if force_refresh and has_data and age < REFRESH_COOLDOWN_SECONDS:
+        wait_s = int(REFRESH_COOLDOWN_SECONDS - age)
+        return store["payload"], None, f"Already refreshed {int(age)}s ago. Next live refresh available in {wait_s}s."
+
+    # Non-blocking lock if we already have good data: concurrent visitors keep viewing without stalling
+    acquired = store["lock"].acquire(blocking=not has_data)
+    if not acquired:
+        return store["payload"], None, "A colleague is refreshing live inventory right now — showing latest complete snapshot."
+
+    try:
+        # Double-check after acquiring lock in case another user just finished the scrape
+        now = time.monotonic()
+        if store["payload"] is not None and not force_refresh and (now - store["last_updated_mono"]) < CACHE_TTL_SECONDS:
+            return store["payload"], None, None
+
+        new_payload, err, discovered = run_async(scrape_all_inventory())
+        if new_payload:
+            min_expected = max(8, int(discovered * 0.7)) if discovered >= 12 else 1
+            if store["payload"] is not None and len(new_payload["skus"]) < min_expected:
+                note = (
+                    f"BCL temporarily throttled this refresh ({len(new_payload['skus'])}/{discovered} SKUs). "
+                    "Kept previous complete table live — try Refresh again in 30 seconds."
+                )
+                return store["payload"], None, note
+
+            store["payload"] = new_payload
+            store["last_updated_mono"] = time.monotonic()
+            store["last_error"] = None
+            return new_payload, None, None
+
+        store["last_error"] = err
+        if store["payload"] is not None:
+            return store["payload"], None, f"Live refresh skipped ({err}). Showing last complete table."
+        return None, err, None
+    finally:
+        store["lock"].release()
 
 
 HTML_TEMPLATE = r"""<!DOCTYPE html>
@@ -835,7 +939,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 <style>
   * { box-sizing: border-box; }
   html, body { margin: 0; padding: 0; background: #111317; color: #f3f4f6; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif; }
-  .bcl-app { padding: 4px 2px 10px; }
+  .bcl-app { padding: 4px 2px 18px; }
   .bcl-top { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 10px; }
   .bcl-label { font-size: 14px; font-weight: 700; color: #ffd166; white-space: nowrap; }
   .bcl-select, .bcl-btn, .bcl-search {
@@ -850,7 +954,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   .bcl-btn-gold:hover { background: #855500; }
   .bcl-picker {
     display: none; background: #181b22; border: 1px solid #3a3f4b; border-radius: 8px;
-    padding: 10px; margin-bottom: 12px; max-height: 340px; overflow-y: auto; -webkit-overflow-scrolling: touch;
+    padding: 10px; margin-bottom: 12px; max-height: 320px; overflow-y: auto; -webkit-overflow-scrolling: touch;
   }
   .bcl-picker.open { display: block; }
   .bcl-picker-bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 10px; position: sticky; top: 0; background: #181b22; padding-bottom: 8px; border-bottom: 1px solid #2d323e; z-index: 2; }
@@ -863,7 +967,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   .bcl-store-item { display: flex; align-items: center; gap: 7px; font-size: 13px; padding: 4px 2px; cursor: pointer; }
   .bcl-store-city { color: #9ca3af; font-size: 11px; }
   .bcl-meta { font-size: 13px; color: #d1d5db; margin: 4px 0 8px; display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; align-items: center; }
-  .bcl-wrap { max-width: 100%; max-height: 76vh; overflow: auto; -webkit-overflow-scrolling: touch; border: 1px solid #333; border-radius: 6px; }
+  .bcl-wrap { max-width: 100%; max-height: 740px; overflow: auto; -webkit-overflow-scrolling: touch; border: 1px solid #333; border-radius: 6px; }
   .bcl-tbl { border-collapse: collapse; width: max-content; background: #121212; color: #fff; font-size: 13px; }
   .bcl-tbl th, .bcl-tbl td { border: 1px solid #333; padding: 6px 8px; text-align: center; }
   .bcl-tbl thead { position: -webkit-sticky; position: sticky; top: 0; z-index: 4; }
@@ -1223,16 +1327,16 @@ with col_title:
         unsafe_allow_html=True,
     )
 with col_btn:
-    refresh_clicked = st.button("Run / Refresh Live Inventory", type="primary", use_container_width=True)
+    refresh_clicked = st.button("Run / Refresh Live Inventory", type="primary", width="stretch")
 
-if refresh_clicked:
-    get_cached_inventory.clear()
+with st.spinner("Pulling live inventory across all BC Liquor Stores (~20-35s)..."):
+    payload, err, notice = get_inventory_safe(force_refresh=refresh_clicked)
 
-with st.spinner("Pulling live inventory across all BC Liquor Stores (~25s)..."):
-    payload, err = get_cached_inventory()
+if notice:
+    st.info(notice)
 
 if err or not payload:
-    st.error(f"Could not pull live BCL data: {err}. Wait 10 seconds and tap Run / Refresh Live Inventory again.")
+    st.error(f"Could not pull live BCL data: {err}. Wait 15 seconds and tap Run / Refresh Live Inventory again.")
 else:
     data_json = json.dumps(payload).replace("</", r"<\/")
     rendered_html = (
@@ -1241,4 +1345,8 @@ else:
         .replace("__STARTING_REGION_JSON__", json.dumps(STARTING_REGION))
         .replace("__TIMESTAMP__", html_lib.escape(payload["timestamp"]))
     )
-    components.html(rendered_html, height=820, scrolling=True)
+    if hasattr(st, "iframe"):
+        st.iframe(rendered_html, width="stretch", height=860, alt="Steamworks Live BCL Inventory Table")
+    else:
+        import streamlit.components.v1 as components
+        components.html(rendered_html, height=860, scrolling=True)

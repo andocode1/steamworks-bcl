@@ -438,7 +438,7 @@ async def fetch_live_skus_in_browser(page):
     try:
         resp = await page.goto(
             "https://www.bcliquorstores.com/product-catalogue?search=steamworks&sort=_score:desc&page=1",
-            wait_until="load",
+            wait_until="domcontentloaded",
             timeout=30000,
         )
         status = resp.status if resp else 0
@@ -540,7 +540,7 @@ async def scrape_sku_on_page(page, sku, capture_urls=False):
 
     page.on("response", on_res)
     try:
-        resp = await page.goto(f"https://www.bcliquorstores.com/product/{sku}", wait_until="load", timeout=30000)
+        resp = await page.goto(f"https://www.bcliquorstores.com/product/{sku}", wait_until="domcontentloaded", timeout=30000)
         status = resp.status if resp else 0
         if status in (403, 429, 503):
             return found, [], f"HTTP {status}"

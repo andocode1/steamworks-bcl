@@ -365,13 +365,22 @@ def extract_all_stores_from_json(obj, found=None):
                 found[sid] = val
 
         src_obj = obj.get("store") if isinstance(obj.get("store"), dict) else obj
-        name_val = src_obj.get("name") or src_obj.get("storeName") or src_obj.get("store_name") or src_obj.get("title")
+        name_val = (
+            src_obj.get("name")
+            or src_obj.get("storeName")
+            or src_obj.get("store_name")
+            or src_obj.get("title")
+            or src_obj.get("locationName")
+        )
         qty_val = None
         for container in (obj, src_obj):
             for k, v in container.items():
                 if any(w in k.lower() for w in ["qty", "quant", "stock", "avail", "inventory", "onhand"]):
-                    if isinstance(v, (int, float)) and v >= 0:
+                    if isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0:
                         qty_val = int(v)
+                        break
+                    elif isinstance(v, str) and v.strip().isdigit():
+                        qty_val = int(v.strip())
                         break
             if qty_val is not None:
                 break
@@ -383,6 +392,8 @@ def extract_all_stores_from_json(obj, found=None):
         if isinstance(name_val, str) and qty_val is not None and has_store_meta:
             sid = canonical_store_id(name_val)
             city = str(src_obj.get("city") or src_obj.get("municipality") or "").strip()
+            if not city and isinstance(src_obj.get("address"), dict):
+                city = str(src_obj["address"].get("city") or "").strip()
             if 2 <= len(sid) <= 55:
                 found[sid] = (city, qty_val)
 
@@ -431,6 +442,18 @@ async def setup_fast_routing(context):
     await context.route("**/*", route_handler)
 
 
+async def dismiss_overlays(page):
+    for txt in ["Yes", "I am 19", "Enter", "Accept"]:
+        btn = page.locator(f"button:visible:has-text('{txt}')").first
+        try:
+            if await btn.is_visible(timeout=250):
+                await btn.click(timeout=2000)
+                await page.wait_for_timeout(250)
+                return
+        except Exception:
+            pass
+
+
 async def fetch_live_skus_in_browser(page):
     sku_meta = {}
     block_reason = None
@@ -448,12 +471,7 @@ async def fetch_live_skus_in_browser(page):
         if block_reason:
             return sku_meta, block_reason
 
-        for txt in ["Yes", "I am 19", "Enter"]:
-            btn = page.locator(f"button:visible:has-text('{txt}')").first
-            if await btn.count() > 0:
-                await btn.click()
-                await page.wait_for_timeout(300)
-                break
+        await dismiss_overlays(page)
 
         for term in ["steamworks", "steelhead", "rascal"]:
             res = None
@@ -519,19 +537,25 @@ async def scrape_sku_on_page(page, sku, capture_urls=False):
     tasks = []
     block_hit = None
     found = {}
+    diag = ""
 
     async def handle_res(res):
         try:
-            ct = (res.headers.get("content-type") or "").lower()
             url = res.url
-            if res.status == 200 and any(t in ct for t in ["json", "html", "text"]):
-                if not any(ext in url.lower() for ext in [".css", ".js", ".png", ".jpg", ".svg", ".woff"]):
-                    body = await res.text()
-                    # Require numbered stock (e.g. "64 IN STOCK") or store city JSON so static product HTML is ignored
-                    if NUM_IN_STOCK_RE.search(body) or (
-                        "json" in ct and any(k in body.upper() for k in ["CAULFEILD", "SQUAMISH", "VICTORIA", "KELOWNA"])
-                    ):
-                        captured.append((url, body))
+            url_l = url.lower()
+            if res.status != 200 or url_l.rstrip("/").endswith(f"/product/{sku}"):
+                return
+            if any(ext in url_l for ext in (".css", ".js", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".woff", ".ico")):
+                return
+            ct = (res.headers.get("content-type") or "").lower()
+            if not any(t in ct for t in ("json", "html", "text", "xml")):
+                return
+            body = await res.text()
+            body_up = body.upper()
+            if NUM_IN_STOCK_RE.search(body) or any(
+                k in body_up for k in ("CAULFEILD", "PARK ROYAL", "AMBLESIDE", "WHISTLER MARKET")
+            ):
+                captured.append((url, body))
         except Exception:
             pass
 
@@ -543,63 +567,84 @@ async def scrape_sku_on_page(page, sku, capture_urls=False):
         resp = await page.goto(f"https://www.bcliquorstores.com/product/{sku}", wait_until="domcontentloaded", timeout=30000)
         status = resp.status if resp else 0
         if status in (403, 429, 503):
-            return found, [], f"HTTP {status}"
+            return found, [], f"HTTP {status}", f"sku={sku} status={status}"
         if status == 404:
-            return found, [], None
+            return found, [], None, f"sku={sku} status=404"
 
-        for txt in ["Yes", "I am 19", "Enter"]:
-            btn = page.locator(f"button:visible:has-text('{txt}')").first
-            if await btn.count() > 0:
-                await btn.click()
-                await page.wait_for_timeout(250)
-                break
+        await dismiss_overlays(page)
 
+        # Explicitly wait for the visible Where to Buy button (do NOT use instant .count())
         wtb = page.locator("a:visible, button:visible").filter(has_text=re.compile(r"where to buy", re.I)).first
-        if await wtb.count() > 0:
-            await wtb.scroll_into_view_if_needed()
-            await wtb.click()
+        try:
+            await wtb.wait_for(state="visible", timeout=10000)
+        except Exception:
+            await dismiss_overlays(page)
+            try:
+                await wtb.wait_for(state="visible", timeout=5000)
+            except Exception as e:
+                title = await page.title()
+                body_txt = await page.evaluate("() => (document.body && document.body.innerText || '').slice(0, 200)")
+                block_hit = is_block_page(status, title, body_txt)
+                diag = f"sku={sku} status={status} wtb_missing title={title[:40]!r}"
+                return found, [], block_hit, diag
 
-            # Strictly wait for numbered store stock ("64 IN STOCK"), NOT static "In Stock" page text
-            loaded = False
-            for wait_ms in (7000, 8000):
+        # Let Drupal/JS finish binding the click handler before clicking
+        await page.wait_for_timeout(450)
+        try:
+            await wtb.scroll_into_view_if_needed(timeout=4000)
+        except Exception:
+            pass
+        try:
+            await wtb.click(timeout=5000)
+        except Exception:
+            await wtb.click(force=True, timeout=5000)
+
+        # Poll up to 12s for either an intercepted inventory payload or rendered numbered store stock
+        retried_click = False
+        poll_start = time.monotonic()
+        while time.monotonic() - poll_start < 12.0:
+            if captured:
+                await page.wait_for_timeout(400)
+                break
+            has_dom_stock = await page.evaluate(
+                "() => /\\b\\d+\\s+IN\\s+STOCK\\b/i.test(document.body ? document.body.innerText : '')"
+            )
+            if has_dom_stock:
+                await page.wait_for_timeout(400)
+                break
+            if not retried_click and (time.monotonic() - poll_start) > 4.5:
+                retried_click = True
                 try:
-                    await page.wait_for_function(
-                        "() => /\\b\\d+\\s+IN\\s+STOCK\\b/i.test(document.body ? document.body.innerText : '')",
-                        timeout=wait_ms,
-                    )
-                    loaded = True
-                    break
+                    if await wtb.is_visible():
+                        await wtb.click(force=True, timeout=3000)
                 except Exception:
-                    # Retry clicking Where to Buy once if JS click handler initialized late
-                    if wait_ms == 7000 and await wtb.is_visible():
-                        try:
-                            await wtb.click()
-                        except Exception:
-                            pass
+                    pass
+            await page.wait_for_timeout(300)
 
-            await page.wait_for_timeout(600 if loaded else 1000)
-            if tasks:
-                await asyncio.gather(*tasks, return_exceptions=True)
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
-            for _, body in captured:
-                net_parsed = parse_payload_all(body)
-                if len(net_parsed) > len(found):
-                    found = net_parsed
+        for _, body in captured:
+            net_parsed = parse_payload_all(body)
+            if len(net_parsed) > len(found):
+                found = net_parsed
 
-            if len(found) < 5:
-                body_txt = await page.evaluate("() => document.body ? document.body.innerText : ''")
-                dom_parsed = extract_all_stores_from_text(body_txt)
-                if len(dom_parsed) > len(found):
-                    found = dom_parsed
-                if not found:
-                    block_hit = is_block_page(status, await page.title(), body_txt[:400])
-    except Exception:
-        pass
+        if len(found) < 5:
+            body_txt = await page.evaluate("() => document.body ? document.body.innerText : ''")
+            dom_parsed = extract_all_stores_from_text(body_txt)
+            if len(dom_parsed) > len(found):
+                found = dom_parsed
+            if not found:
+                title = await page.title()
+                block_hit = is_block_page(status, title, body_txt[:400])
+                diag = f"sku={sku} status={status} clicked_no_stock cap={len(captured)} title={title[:40]!r}"
+    except Exception as e:
+        diag = f"sku={sku} exc={type(e).__name__}: {str(e)[:80]}"
     finally:
         page.remove_listener("response", on_res)
 
     urls = [u for u, _ in captured] if capture_urls else []
-    return found, urls, block_hit
+    return found, urls, block_hit, diag
 
 
 async def fetch_api_batch(page, items):
@@ -1027,6 +1072,7 @@ async def main():
     per_sku_results = {}
     blocks = []
     failed_statuses = []
+    probe_diags = []
     mode = "unknown"
     probe_url_log = []
 
@@ -1051,11 +1097,13 @@ async def main():
             api_template = None
 
             for p_sku in probe_candidates[:3]:
-                found, urls, b_err = await scrape_sku_on_page(probe_page, p_sku, capture_urls=True)
+                found, urls, b_err, diag = await scrape_sku_on_page(probe_page, p_sku, capture_urls=True)
                 if found:
                     per_sku_results[p_sku] = found
                 if b_err:
                     blocks.append(b_err)
+                if diag:
+                    probe_diags.append(diag)
                 probe_url_log.extend(urls[:3])
 
                 if urls:
@@ -1112,18 +1160,20 @@ async def main():
             else:
                 mode = "single-tab-modal"
                 for s in remaining:
-                    found, _, b_err = await scrape_sku_on_page(probe_page, s, capture_urls=False)
+                    found, _, b_err, diag = await scrape_sku_on_page(probe_page, s, capture_urls=False)
                     if found:
                         per_sku_results[s] = found
                     if b_err:
                         blocks.append(b_err)
+                    if diag and len(probe_diags) < 4:
+                        probe_diags.append(diag)
                     await main_page.wait_for_timeout(300)
 
                 missing = [s for s in all_skus if not per_sku_results.get(s)]
                 if missing:
                     await main_page.wait_for_timeout(1500)
                     for s in missing:
-                        found, _, _ = await scrape_sku_on_page(probe_page, s, capture_urls=False)
+                        found, _, _, _ = await scrape_sku_on_page(probe_page, s, capture_urls=False)
                         if found:
                             per_sku_results[s] = found
                         await main_page.wait_for_timeout(400)
@@ -1180,6 +1230,8 @@ async def main():
         f"elapsed={elapsed:.1f}s | probe_urls={probe_url_log[:2]} | failed={failed_statuses[:8]}",
         flush=True,
     )
+    if probe_diags:
+        print(f"[BCL] probe_diag={probe_diags[:3]}", flush=True)
 
     min_expected = max(8, int(discovered_cnt * 0.7)) if discovered_cnt >= 12 else 1
     if len(sorted_skus) < min_expected:

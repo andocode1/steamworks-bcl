@@ -722,7 +722,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 <div class="bcl-app" id="bclApp">
   <div class="bcl-header">
     <h1 class="bcl-title">Steamworks Live BCL Inventory</h1>
-    <span class="bcl-updated">Last Auto-Refresh: __TIMESTAMP__</span>
+    <span class="bcl-updated">Last Auto-Refresh: __TIMESTAMP__ <em style="color:#9ca3af;font-weight:400;">(auto-refreshes hourly)</em></span>
   </div>
 
   <div class="bcl-top">

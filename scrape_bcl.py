@@ -176,6 +176,7 @@ ADDR_LINE_RE = re.compile(
     re.I,
 )
 CITY_LINE_RE = re.compile(r"^([A-Za-z0-9 .'\-]+?),\s*BC(?:\s+[A-Z]\d[A-Z]\s*\d[A-Z]\d)?$", re.I)
+NUM_IN_STOCK_RE = re.compile(r"\b\d+\s+IN\s+STOCK\b", re.I)
 
 
 def canonical_store_id(raw_name):
@@ -359,7 +360,7 @@ def extract_all_stores_from_json(obj, found=None):
         for item in obj:
             extract_all_stores_from_json(item, found)
     elif isinstance(obj, dict):
-        if isinstance(obj.get("data"), str) and "IN STOCK" in obj["data"].upper():
+        if isinstance(obj.get("data"), str) and NUM_IN_STOCK_RE.search(obj["data"]):
             for sid, val in extract_all_stores_from_text(obj["data"]).items():
                 found[sid] = val
 
@@ -437,8 +438,8 @@ async def fetch_live_skus_in_browser(page):
     try:
         resp = await page.goto(
             "https://www.bcliquorstores.com/product-catalogue?search=steamworks&sort=_score:desc&page=1",
-            wait_until="domcontentloaded",
-            timeout=25000,
+            wait_until="load",
+            timeout=30000,
         )
         status = resp.status if resp else 0
         title = await page.title()
@@ -451,7 +452,7 @@ async def fetch_live_skus_in_browser(page):
             btn = page.locator(f"button:visible:has-text('{txt}')").first
             if await btn.count() > 0:
                 await btn.click()
-                await page.wait_for_timeout(250)
+                await page.wait_for_timeout(300)
                 break
 
         for term in ["steamworks", "steelhead", "rascal"]:
@@ -526,7 +527,8 @@ async def scrape_sku_on_page(page, sku, capture_urls=False):
             if res.status == 200 and any(t in ct for t in ["json", "html", "text"]):
                 if not any(ext in url.lower() for ext in [".css", ".js", ".png", ".jpg", ".svg", ".woff"]):
                     body = await res.text()
-                    if "IN STOCK" in body.upper() or (
+                    # Require numbered stock (e.g. "64 IN STOCK") or store city JSON so static product HTML is ignored
+                    if NUM_IN_STOCK_RE.search(body) or (
                         "json" in ct and any(k in body.upper() for k in ["CAULFEILD", "SQUAMISH", "VICTORIA", "KELOWNA"])
                     ):
                         captured.append((url, body))
@@ -538,7 +540,7 @@ async def scrape_sku_on_page(page, sku, capture_urls=False):
 
     page.on("response", on_res)
     try:
-        resp = await page.goto(f"https://www.bcliquorstores.com/product/{sku}", wait_until="domcontentloaded", timeout=25000)
+        resp = await page.goto(f"https://www.bcliquorstores.com/product/{sku}", wait_until="load", timeout=30000)
         status = resp.status if resp else 0
         if status in (403, 429, 503):
             return found, [], f"HTTP {status}"
@@ -549,18 +551,33 @@ async def scrape_sku_on_page(page, sku, capture_urls=False):
             btn = page.locator(f"button:visible:has-text('{txt}')").first
             if await btn.count() > 0:
                 await btn.click()
-                await page.wait_for_timeout(200)
+                await page.wait_for_timeout(250)
                 break
 
         wtb = page.locator("a:visible, button:visible").filter(has_text=re.compile(r"where to buy", re.I)).first
         if await wtb.count() > 0:
+            await wtb.scroll_into_view_if_needed()
             await wtb.click()
-            try:
-                await page.wait_for_selector("text=/IN STOCK/i", timeout=12000)
-                await page.wait_for_timeout(400)
-            except Exception:
-                await page.wait_for_timeout(1200)
 
+            # Strictly wait for numbered store stock ("64 IN STOCK"), NOT static "In Stock" page text
+            loaded = False
+            for wait_ms in (7000, 8000):
+                try:
+                    await page.wait_for_function(
+                        "() => /\\b\\d+\\s+IN\\s+STOCK\\b/i.test(document.body ? document.body.innerText : '')",
+                        timeout=wait_ms,
+                    )
+                    loaded = True
+                    break
+                except Exception:
+                    # Retry clicking Where to Buy once if JS click handler initialized late
+                    if wait_ms == 7000 and await wtb.is_visible():
+                        try:
+                            await wtb.click()
+                        except Exception:
+                            pass
+
+            await page.wait_for_timeout(600 if loaded else 1000)
             if tasks:
                 await asyncio.gather(*tasks, return_exceptions=True)
 
@@ -590,7 +607,7 @@ async def fetch_api_batch(page, items):
         """async (batch) => {
             return await Promise.all(batch.map(async (it) => {
                 const ctrl = new AbortController();
-                const timer = setTimeout(() => ctrl.abort(), 14000);
+                const timer = setTimeout(() => ctrl.abort(), 25000);
                 try {
                     const r = await fetch(it.url, { signal: ctrl.signal });
                     const txt = r.status === 200 ? await r.text() : "";
@@ -1009,7 +1026,9 @@ async def main():
     t_start = time.monotonic()
     per_sku_results = {}
     blocks = []
+    failed_statuses = []
     mode = "unknown"
+    probe_url_log = []
 
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=True, args=["--no-sandbox", "--disable-dev-shm-usage"])
@@ -1037,6 +1056,7 @@ async def main():
                     per_sku_results[p_sku] = found
                 if b_err:
                     blocks.append(b_err)
+                probe_url_log.extend(urls[:3])
 
                 if urls:
                     val_candidates = [s for s in probe_candidates if s != p_sku and s not in per_sku_results]
@@ -1072,9 +1092,11 @@ async def main():
                         parsed = parse_payload_all(item["text"]) if item["status"] == 200 else {}
                         if parsed:
                             per_sku_results[item["sku"]] = parsed
-                        elif item["status"] in (403, 429, 503):
-                            blocks.append(f"HTTP {item['status']}")
-                    await main_page.wait_for_timeout(250)
+                        else:
+                            failed_statuses.append(f"{item['sku']}:{item['status']}")
+                            if item["status"] in (403, 429, 503):
+                                blocks.append(f"HTTP {item['status']}")
+                    await main_page.wait_for_timeout(300)
 
                 for delay_ms in (1500, 3000):
                     missing = [s for s in all_skus if not per_sku_results.get(s)]
@@ -1086,7 +1108,7 @@ async def main():
                         parsed = parse_payload_all(res["text"]) if res["status"] == 200 else {}
                         if parsed:
                             per_sku_results[s] = parsed
-                        await main_page.wait_for_timeout(450)
+                        await main_page.wait_for_timeout(500)
             else:
                 mode = "single-tab-modal"
                 for s in remaining:
@@ -1152,6 +1174,13 @@ async def main():
     )
 
     discovered_cnt = len(sku_meta)
+    elapsed = time.monotonic() - t_start
+    print(
+        f"[BCL] mode={mode} | skus={len(sorted_skus)}/{discovered_cnt} | stores={len(sorted_stores)} | "
+        f"elapsed={elapsed:.1f}s | probe_urls={probe_url_log[:2]} | failed={failed_statuses[:8]}",
+        flush=True,
+    )
+
     min_expected = max(8, int(discovered_cnt * 0.7)) if discovered_cnt >= 12 else 1
     if len(sorted_skus) < min_expected:
         print(
@@ -1182,11 +1211,7 @@ async def main():
     with open("public/index.html", "w", encoding="utf-8") as f:
         f.write(out_html)
 
-    print(
-        f"[BCL] SUCCESS mode={mode} | skus={len(sorted_skus)}/{discovered_cnt} | "
-        f"stores={len(sorted_stores)} | elapsed={time.monotonic() - t_start:.1f}s",
-        flush=True,
-    )
+    print("[BCL] Built public/index.html successfully.", flush=True)
 
 
 if __name__ == "__main__":
